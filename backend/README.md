@@ -78,7 +78,7 @@ backend/
 
 ### 1. Prerequisites
 
-- Python 3.11+
+- Python 3.11 recommended (3.13 works for core backend, ML extras are optional)
 - PostgreSQL running locally (or connection string to a remote instance)
 
 ### 2. Create virtual environment
@@ -88,6 +88,12 @@ cd backend
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
+```
+
+Optional ML dependencies (TensorFlow + image stack):
+
+```bash
+pip install -r requirements-ml.txt
 ```
 
 ### 3. Configure environment

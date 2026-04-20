@@ -5,7 +5,7 @@ import socket
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI
+from fastapi import FastAPI, UploadFile, File, Body
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -15,6 +15,7 @@ from .database import engine
 from .models.base import Base
 from .routers import rooms_router, files_router, ws_router
 from .services.cleanup_service import CleanupService
+from .services.analysis_service import AnalysisService
 
 # Resolve the built React frontend dist folder
 # Works both locally (../frontend/dist) and on Azure App Service (/home/site/wwwroot/frontend/dist)
@@ -25,12 +26,15 @@ logger = logging.getLogger("fileshare")
 
 cleanup = CleanupService(interval_seconds=60)
 
-print()
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # Startup: create tables (dev convenience) & start cleanup
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+    
+    # Load CNN models
+    AnalysisService.load_model()
+    
     cleanup.start()
     logger.info("FileShare API started")
     yield
@@ -64,6 +68,42 @@ app.include_router(ws_router)
 @app.get("/health")
 async def health():
     return {"status": "ok"}
+
+
+@app.post("/analyze-file")
+async def analyze_file_generic(
+    file_path: str | None = Body(None, embed=True),
+    file: UploadFile | None = File(None),
+):
+    """
+    Generic analysis endpoint that accepts a local file path OR a file upload.
+    """
+    from .services.analysis_service import AnalysisService
+    import uuid
+    
+    if file_path:
+        path = Path(file_path)
+        if not path.exists():
+            from fastapi import HTTPException
+            raise HTTPException(404, "File not found")
+        return await AnalysisService.analyze_file(path)
+    
+    if file:
+        temp_id = uuid.uuid4()
+        upload_dir = Path(get_settings().UPLOAD_DIR)
+        upload_dir.mkdir(parents=True, exist_ok=True)
+        temp_path = upload_dir / f"temp_{temp_id}_{file.filename}"
+        try:
+            with temp_path.open("wb") as f:
+                while chunk := await file.read(65536):
+                    f.write(chunk)
+            return await AnalysisService.analyze_file(temp_path)
+        finally:
+            if temp_path.exists():
+                temp_path.unlink()
+                
+    from fastapi import HTTPException
+    raise HTTPException(400, "Must provide either file_path or file upload.")
 
 
 @app.get("/server-info")

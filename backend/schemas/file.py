@@ -16,4 +16,11 @@ class FileResponse(BaseModel):
     checksum: str | None = None   # SHA-256 hex digest; None for legacy files
     uploaded_at: datetime
 
+    # --- CNN-based file intelligence fields ---
+    file_type: str | None = None
+    confidence: float | None = None
+    threat_score: float | None = None
+    tags: list[str] | None = None
+    is_quarantined: bool = False
+
     model_config = {"from_attributes": True}

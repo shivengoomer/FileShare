@@ -5,7 +5,7 @@ import uuid
 from datetime import datetime, timezone
 
 import qrcode
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Body, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -80,7 +80,7 @@ async def get_room(
 @router.post("/{room_id}/join", response_model=RoomResponse)
 async def join_room(
     room_id: uuid.UUID,
-    body: RoomJoin = RoomJoin(),
+    body: RoomJoin = Body(default_factory=RoomJoin),
     db: AsyncSession = Depends(get_db),
 ):
     room = await RoomService.get_room(db, room_id)

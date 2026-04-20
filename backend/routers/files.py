@@ -5,7 +5,7 @@ import uuid
 import zipfile
 from pathlib import Path
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Query, UploadFile, File as FastAPIFile
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, UploadFile, File as FastAPIFile, BackgroundTasks
 from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -13,10 +13,119 @@ from ..database import get_db
 from ..schemas.file import FileResponse as FileSchema
 from ..services.file_service import FileService, CHUNK_SIZE
 from ..services.room_service import RoomService
+from ..services.analysis_service import AnalysisService
 from ..services.websocket_manager import manager
 from ..config import get_settings
 
 router = APIRouter(prefix="/rooms/{room_id}", tags=["files"])
+
+async def _analyze_file_background(room_id: uuid.UUID, file_id: uuid.UUID):
+    """Background task to run CNN analysis on an uploaded file."""
+    from ..database import async_session_factory
+    from ..models.file import File as FileModel
+    from sqlalchemy import select
+
+    try:
+        async with async_session_factory() as db:
+            # Fetch the record
+            stmt = select(FileModel).where(FileModel.id == file_id, FileModel.room_id == room_id)
+            res = await db.execute(stmt)
+            file_record = res.scalar_one_or_none()
+            
+            if not file_record:
+                return
+            
+            file_path = FileService.get_file_path(room_id, file_record.filename)
+            if not file_path.exists():
+                return
+
+            # Run inference
+            analysis = await AnalysisService.analyze_file(file_path)
+            
+            # Update record
+            file_record.file_type = analysis["file_type"]
+            file_record.confidence = analysis["confidence"]
+            file_record.threat_score = analysis["threat_score"]
+            file_record.tags = analysis["tags"]
+            file_record.is_quarantined = analysis["threat_score"] > 0.85
+            
+            await db.commit()
+
+            # Notify clients about the update via WebSocket
+            await manager.broadcast_file_uploaded(
+                room_id,
+                {
+                    "id": str(file_id),
+                    "original_filename": file_record.original_filename,
+                    "analysis_complete": True,
+                    "file_type": file_record.file_type,
+                    "confidence": file_record.confidence,
+                    "threat_score": file_record.threat_score,
+                    "tags": file_record.tags,
+                    "is_quarantined": file_record.is_quarantined,
+                },
+            )
+    except Exception as e:
+        import logging
+        logging.getLogger("fileshare").error(f"Background analysis error for file {file_id}: {e}")
+
+
+# ---------------------------------------------------------------------------
+# File Analysis Endpoints
+# ---------------------------------------------------------------------------
+
+@router.post("/analyze-file/{file_id}")
+async def analyze_existing_file(
+    room_id: uuid.UUID,
+    file_id: uuid.UUID,
+    db: AsyncSession = Depends(get_db),
+):
+    """Trigger CNN analysis for an already uploaded file."""
+    file_record = await FileService.get_file(db, room_id, file_id)
+    if not file_record:
+        raise HTTPException(404, "File not found")
+
+    file_path = FileService.get_file_path(room_id, file_record.filename)
+    if not file_path.exists():
+        raise HTTPException(404, "File not found on disk")
+
+    analysis = await AnalysisService.analyze_file(file_path)
+    
+    # Update record
+    file_record.file_type = analysis["file_type"]
+    file_record.confidence = analysis["confidence"]
+    file_record.threat_score = analysis["threat_score"]
+    file_record.tags = analysis["tags"]
+    file_record.is_quarantined = analysis["threat_score"] > 0.85
+
+    await db.commit()
+    await db.refresh(file_record)
+
+    return analysis
+
+
+@router.post("/analyze-file")
+async def analyze_uploaded_file(
+    room_id: uuid.UUID,
+    file: UploadFile = FastAPIFile(...),
+):
+    """Run CNN analysis on a direct file upload without saving it to a room."""
+    # Temporary save to run analysis
+    temp_id = uuid.uuid4()
+    upload_dir = Path(get_settings().UPLOAD_DIR)
+    upload_dir.mkdir(parents=True, exist_ok=True)
+    temp_path = upload_dir / f"temp_{temp_id}_{file.filename}"
+    
+    try:
+        with temp_path.open("wb") as f:
+            while chunk := await file.read(65536):
+                f.write(chunk)
+        
+        analysis = await AnalysisService.analyze_file(temp_path)
+        return analysis
+    finally:
+        if temp_path.exists():
+            temp_path.unlink()
 
 
 # ---------------------------------------------------------------------------
@@ -27,6 +136,7 @@ router = APIRouter(prefix="/rooms/{room_id}", tags=["files"])
 async def upload_files(
     room_id: uuid.UUID,
     files: list[UploadFile],
+    background_tasks: BackgroundTasks,
     db: AsyncSession = Depends(get_db),
 ):
     room = await RoomService.get_room(db, room_id)
@@ -46,6 +156,10 @@ async def upload_files(
                 content_type=upload.content_type or "application/octet-stream",
             )
             results.append(file_record)
+            
+            # Queue analysis
+            background_tasks.add_task(_analyze_file_background, room_id, file_record.id)
+            
             await manager.broadcast_file_uploaded(
                 room_id,
                 {
@@ -122,6 +236,7 @@ async def put_chunk(
 async def complete_chunked_upload(
     room_id: uuid.UUID,
     upload_id: str,
+    background_tasks: BackgroundTasks,
     sha256: str = Query(..., description="Expected SHA-256 hex digest of the full file"),
     db: AsyncSession = Depends(get_db),
 ):
@@ -138,6 +253,9 @@ async def complete_chunked_upload(
         file_record = await FileService.complete_chunked_upload(db, upload_id, sha256)
     except ValueError as e:
         raise HTTPException(400, str(e))
+
+    # Queue analysis
+    background_tasks.add_task(_analyze_file_background, room_id, file_record.id)
 
     await manager.broadcast_file_uploaded(
         room_id,
@@ -246,4 +364,3 @@ async def download_all(
         media_type="application/zip",
         headers={"Content-Disposition": f"attachment; filename=room_{room_id}_files.zip"},
     )
-

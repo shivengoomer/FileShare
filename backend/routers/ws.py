@@ -59,8 +59,10 @@ async def websocket_endpoint(websocket: WebSocket, room_id: uuid.UUID):
             elif msg_type == "file_available":
                 # Uploader announces a file; stamp peer_id so receivers know
                 # who to request from, then broadcast to the room.
-                msg["file"]["peer_id"] = peer_id
-                await manager.broadcast(room_id, msg)
+                file_payload = msg.get("file")
+                if isinstance(file_payload, dict):
+                    file_payload["peer_id"] = peer_id
+                    await manager.broadcast(room_id, msg)
 
             elif msg_type == "file_removed":
                 msg["peer_id"] = peer_id

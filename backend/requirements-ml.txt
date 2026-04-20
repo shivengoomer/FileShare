@@ -1,0 +1,7 @@
+-r requirements.txt
+
+# Optional ML stack for file intelligence
+# TensorFlow wheels are not available for every Python version.
+tensorflow==2.18.*; python_version < "3.13"
+numpy==2.0.*
+pillow==11.0.*
